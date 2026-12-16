@@ -13,9 +13,12 @@ class LightningProviderAlreadyLinkedError(Exception):
     pass
 
 
-async def create_challenge(db: Prisma):
+async def create_challenge(db: Prisma, linked_user_id: int | None = None):
+    """Avec `linked_user_id`, la signature du challenge rattachera le wallet à cet utilisateur."""
     k1 = urandom(32).hex()
     await db.lnurl_auth.create(data={"k1": k1})
+    if linked_user_id is not None:
+        await db.lnurl_auth.update(where={"k1": k1}, data={"user_id": linked_user_id})
 
     callback_url = f"{settings.lightning_callback_url}?k1={k1}&tag=login"
     log.debug(callback_url)

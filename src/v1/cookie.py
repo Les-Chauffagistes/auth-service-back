@@ -15,7 +15,7 @@ def set_cookie_and_redirect(response: Response, access_token: str, refresh_token
         access_token,
         httponly=True,
         secure=settings.environment != "development",
-        samesite="None",
+        samesite="Lax",
         domain=DOMAIN_NAME,
         path="/"
     )
@@ -24,7 +24,7 @@ def set_cookie_and_redirect(response: Response, access_token: str, refresh_token
         refresh_token,
         httponly=True,
         secure=settings.environment != "development",
-        samesite="None",
+        samesite="Lax",
         domain=DOMAIN_NAME,
         path="/"
     )
