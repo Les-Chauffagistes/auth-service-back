@@ -11,6 +11,7 @@ from uuid import uuid4
 import jwt
 from prisma import Prisma
 
+from src.settings import settings
 from src.v1.jwt import REFRESH_TOKEN_EXPIRE_DAYS
 from src.v1.services.db_utils import create_with_sequence_repair
 
@@ -55,6 +56,15 @@ async def issue_refresh_token(
     )
 
 
+def _within_grace(rotated_at: datetime) -> bool:
+    grace = settings.oauth_refresh_grace_seconds
+    if grace <= 0:
+        return False
+    if rotated_at.tzinfo is None:
+        rotated_at = rotated_at.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc) - rotated_at <= timedelta(seconds=grace)
+
+
 async def revoke_family(db: Prisma, family_id: str) -> None:
     await db.refresh_tokens.update_many(
         where={"family_id": family_id, "revoked_at": None},
@@ -70,12 +80,21 @@ async def rotate_refresh_token(db: Prisma, refresh_token: str, client_id: str):
     if stored is None or stored.client_id != client_id or stored.family_id is None:
         raise jwt.InvalidTokenError("Invalid refresh token")
 
-    if stored.rotated_at is not None:
-        await revoke_family(db, stored.family_id)
-        raise jwt.InvalidTokenError("Refresh token reuse detected")
-
     if stored.revoked_at is not None:
         raise jwt.InvalidTokenError("Invalid refresh token")
+
+    if stored.rotated_at is not None:
+        if not _within_grace(stored.rotated_at):
+            await revoke_family(db, stored.family_id)
+            raise jwt.InvalidTokenError("Refresh token reuse detected")
+        # Réponse probablement perdue côté client : on émet un token frère dans la même famille.
+        user = await db.users.find_unique(where={"id": stored.user_id})
+        if user is None:
+            raise jwt.InvalidTokenError("Unknown user")
+        sibling = await _insert(
+            db, user_id=stored.user_id, client_id=client_id, family_id=stored.family_id, device_name=stored.device_name
+        )
+        return user, sibling
 
     now = datetime.now(timezone.utc)
     expires_at = stored.expires_at
@@ -115,3 +134,39 @@ async def revoke_refresh_token(db: Prisma, refresh_token: str, client_id: str) -
     if stored is None or stored.client_id != client_id or stored.family_id is None:
         return
     await revoke_family(db, stored.family_id)
+
+
+async def list_devices(db: Prisma, user_id: int) -> list[dict]:
+    """Une entrée par famille encore active, la plus récemment utilisée d'abord."""
+    now = datetime.now(timezone.utc)
+    rows = await db.refresh_tokens.find_many(
+        where={"user_id": user_id, "client_id": {"not": None}, "family_id": {"not": None}, "revoked_at": None},
+        order={"created_at": "asc"},
+    )
+
+    families: dict[str, dict] = {}
+    for row in rows:
+        created_at = row.created_at or now
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=timezone.utc)
+        family = families.setdefault(
+            row.family_id,
+            {"family_id": row.family_id, "client_id": row.client_id, "device_name": row.device_name,
+             "created_at": created_at, "last_used_at": created_at, "active": False},
+        )
+        family["last_used_at"] = max(family["last_used_at"], created_at)
+        expires_at = row.expires_at if row.expires_at.tzinfo else row.expires_at.replace(tzinfo=timezone.utc)
+        if row.rotated_at is None and expires_at > now:
+            family["active"] = True  # le dernier maillon n'est ni tourné ni expiré
+
+    active = [f for f in families.values() if f["active"]]
+    return sorted(active, key=lambda f: f["last_used_at"], reverse=True)
+
+
+async def revoke_device(db: Prisma, user_id: int, family_id: str) -> bool:
+    """False si la famille n'existe pas ou n'appartient pas à l'utilisateur."""
+    owned = await db.refresh_tokens.find_first(where={"family_id": family_id, "user_id": user_id, "client_id": {"not": None}})
+    if owned is None:
+        return False
+    await revoke_family(db, family_id)
+    return True

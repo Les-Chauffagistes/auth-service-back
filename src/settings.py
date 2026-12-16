@@ -22,6 +22,12 @@ class Settings(BaseSettings):
     login_url: str | None = None
     # AppIDs iOS (TEAMID.bundle.id) séparés par des virgules, servis dans l'AASA.
     apple_app_ids: str = ""
+    # Android App Links (assetlinks.json) : package + empreintes SHA-256 du certificat, séparées par des virgules.
+    android_package_name: str = ""
+    android_cert_fingerprints: str = ""
+    # 0 = rotation stricte (tout rejeu révoque la famille). > 0 : un token déjà tourné est encore accepté
+    # pendant N secondes, pour absorber une réponse perdue côté réseau mobile.
+    oauth_refresh_grace_seconds: int = 0
 
 
     model_config = {"env_file": ".env", "extra": "allow"}
@@ -44,6 +50,12 @@ def login_url() -> str:
     parts = urlsplit(public_base_url())
     host = parts.netloc.removeprefix("api.")
     return f"{parts.scheme}://{host}/login"
+
+
+def consent_url() -> str:
+    """Écran de consentement du front, à côté de la page de login."""
+    parts = urlsplit(login_url())
+    return f"{parts.scheme}://{parts.netloc}/consent"
 
 
 settings = Settings()  # type: ignore[call-arg]

@@ -13,6 +13,7 @@ REFRESH_TOKEN_EXPIRE_DAYS = 30
 ONBOARDING_TOKEN_EXPIRE_MINUTES = 10
 RELAY_TOKEN_TYPE = "relay"
 OAUTH_REQUEST_EXPIRE_MINUTES = 15
+CONSENT_REQUEST_EXPIRE_MINUTES = 10
 
 
 def create_access_token(user_id: int, pseudo: str | None, client_id: str | None = None) -> str:
@@ -153,5 +154,24 @@ def create_oauth_request_token(params: dict) -> str:
 def decode_oauth_request_token(token: str) -> dict:
     payload = jwt.decode(token, settings.jwt_secret, algorithms=["HS256"])
     if payload.get("type") != "oauth_request":
+        raise jwt.InvalidTokenError("Invalid token type")
+    return payload
+
+
+def create_consent_token(params: dict, user_id: int) -> str:
+    """Demande d'autorisation validée, liée à l'utilisateur connecté qui doit l'approuver."""
+    payload = {
+        **params,
+        "uid": user_id,
+        "type": "oauth_consent",
+        "iat": datetime.now(timezone.utc),
+        "exp": datetime.now(timezone.utc) + timedelta(minutes=CONSENT_REQUEST_EXPIRE_MINUTES),
+    }
+    return jwt.encode(payload, settings.jwt_secret, algorithm="HS256")
+
+
+def decode_consent_token(token: str) -> dict:
+    payload = jwt.decode(token, settings.jwt_secret, algorithms=["HS256"])
+    if payload.get("type") != "oauth_consent":
         raise jwt.InvalidTokenError("Invalid token type")
     return payload

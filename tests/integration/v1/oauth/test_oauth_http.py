@@ -42,6 +42,17 @@ async def _authorize(client, user, **overrides) -> dict:
     return _redirect_params(response)
 
 
+async def _authorize_relay(client, user, **overrides) -> dict:
+    """Le relais passe par l'écran de consentement du front : authorize -> /consent -> POST approve."""
+    overrides = {"client_id": RELAY, "redirect_uri": RELAY_REDIRECT, "scope": "relay:settings", **overrides}
+    response = await client.get(f"/oauth/authorize?{_authorize_query(**overrides)}", cookies=_session_cookie(user), allow_redirects=False)
+    assert response.status == 302
+    request_token = parse_qs(urlsplit(response.headers["Location"]).query)["request"][0]
+    decision = await client.post("/oauth/consent", json={"request": request_token, "approve": True}, cookies=_session_cookie(user))
+    assert decision.status == 200
+    return {k: v[0] for k, v in parse_qs(urlsplit((await decision.json())["redirect_to"]).query).items()}
+
+
 async def _token(client, **form):
     return await client.post("/oauth/token", data=form)
 
@@ -211,8 +222,8 @@ async def test_protocol_errors_are_returned_to_the_client_redirect_with_state(cl
 
 @pytest.mark.asyncio
 async def test_relay_flow_gets_a_cloistered_token(client, user):
-    params = await _authorize(client, user, client_id=RELAY, redirect_uri=RELAY_REDIRECT, scope="relay:settings")
-    assert urlsplit(RELAY_REDIRECT).netloc == "127.0.0.1:53682" and "code" in params
+    params = await _authorize_relay(client, user)
+    assert "code" in params and params["state"] == "xyz"
 
     response = await _token(client, **_exchange_form(params["code"], client_id=RELAY, redirect_uri=RELAY_REDIRECT), device_name="Raspberry maison")
     body = await response.json()
@@ -233,7 +244,7 @@ async def test_relay_flow_gets_a_cloistered_token(client, user):
 
 @pytest.mark.asyncio
 async def test_relay_token_not_usable_with_mobile_client(client, user):
-    params = await _authorize(client, user, client_id=RELAY, redirect_uri=RELAY_REDIRECT)
+    params = await _authorize_relay(client, user)
     body = await (await _token(client, **_exchange_form(params["code"], client_id=RELAY, redirect_uri=RELAY_REDIRECT))).json()
 
     response = await _token(client, grant_type="refresh_token", client_id=MOBILE, refresh_token=body["refresh_token"])

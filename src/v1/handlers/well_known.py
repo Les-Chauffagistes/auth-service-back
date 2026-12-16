@@ -52,3 +52,24 @@ async def app_callback_fallback(_: Request):
         content_type="text/plain",
         charset="utf-8",
     )
+
+
+@routes.get("/.well-known/assetlinks.json")
+async def android_asset_links(_: Request):
+    """App Links Android pour {base}/oauth/app-callback. 404 tant que package et empreintes ne sont pas configurés."""
+    fingerprints = [f.strip() for f in settings.android_cert_fingerprints.split(",") if f.strip()]
+    if not settings.android_package_name or not fingerprints:
+        return json_response({"error": "not configured"}, status=404)
+
+    return json_response(
+        [
+            {
+                "relation": ["delegate_permission/common.handle_all_urls"],
+                "target": {
+                    "namespace": "android_app",
+                    "package_name": settings.android_package_name,
+                    "sha256_cert_fingerprints": fingerprints,
+                },
+            }
+        ]
+    )

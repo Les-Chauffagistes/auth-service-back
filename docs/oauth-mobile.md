@@ -123,7 +123,10 @@ La réponse a le même format que ci-dessus et contient un **nouveau** `refresh_
 >
 > 1. **Enregistrer le nouveau refresh token avant d'utiliser le nouvel access token**, de façon atomique (Keychain `SecItemUpdate`).
 > 2. **Un seul refresh à la fois** (single-flight) : si 5 requêtes reçoivent `401` en même temps, une seule appelle `/oauth/token`, les autres attendent son résultat. Sans cela, l'app se déconnecte elle-même.
-> 3. Ne jamais rejouer un refresh en cas d'erreur réseau *après* envoi de la requête sans avoir lu la réponse : si le serveur a tourné le token mais que la réponse est perdue, l'ancien token est perdu (pas de période de grâce pour l'instant). Dans ce cas la prochaine tentative échouera avec `invalid_grant` → reconnexion.
+> 3. Si la réponse d'un refresh est perdue (coupure réseau) alors que le serveur a déjà tourné le token, **réessayer avec l'ancien token** :
+>    tant que la période de grâce est active côté serveur (`OAUTH_REFRESH_GRACE_SECONDS`, **désactivée par défaut = 0**, 10 s recommandé),
+>    le serveur délivre alors un nouveau token. Au-delà, ou si la grâce est désactivée, l'ancien token est considéré comme rejoué :
+>    la famille est révoquée (`invalid_grant`) et il faut se reconnecter. Ne comptez donc pas dessus : écrivez le nouveau token dès réception.
 
 ### 2.5 Erreurs de `/oauth/token`
 
@@ -229,11 +232,28 @@ Points d'attention :
 - Dans le **simulateur**, utilisez le schéma custom (aucun prérequis). Testez avec **Discord** ou **identifiant/mot de passe** ;
   **Lightning nécessite un vrai iPhone** avec un wallet (pas de wallet dans le simulateur).
 
-## 5. Android (Kotlin) — à venir
+## 5. Android (Kotlin)
 
 Même flux : **AppAuth-Android** (ou Custom Tabs) avec les mêmes paramètres, `redirect_uri` = App Link
-`{base}/oauth/app-callback` (fichier `assetlinks.json` **pas encore servi** par le back, à ajouter) ou schéma custom en dev.
+`{base}/oauth/app-callback` ou schéma custom en dev (`fr.chauffagistes.app://oauth/callback`).
 Stockage du refresh token : Android Keystore / EncryptedSharedPreferences.
+
+Le back sert `/.well-known/assetlinks.json` (relation `delegate_permission/common.handle_all_urls`) dès que
+`ANDROID_PACKAGE_NAME` et `ANDROID_CERT_FINGERPRINTS` (SHA-256 du certificat de signature, séparés par des virgules) sont
+configurés ; sinon il répond `404`. À fournir : le package name et l'empreinte du keystore (debug **et** release si besoin).
+
+## 5bis. Gérer les appareils connectés
+
+Chaque connexion crée une « famille » de refresh tokens (un appareil). Avec un `Authorization: Bearer <access_token>` :
+
+- `GET {base}/oauth/devices` → `{"devices":[{"family_id","client_id","client_name","device_name","created_at","last_used_at"}]}`
+  (triés par activité récente ; `device_name` vient du paramètre `device_name` envoyé à `/oauth/token`, `null` sinon).
+  Les connexions du relais y figurent aussi. Les sessions web (cookies) n'y sont pas.
+- `DELETE {base}/oauth/devices/{family_id}` → `200 {}` ; `404` si inconnu ou pas à l'utilisateur. Révoque l'appareil
+  (son refresh token cesse de fonctionner ; l'access token en cours reste valide jusqu'à 15 min).
+
+Pour « Se déconnecter de cet appareil », utiliser plutôt `/oauth/revoke` (§2.6). Il n'y a pas de « déconnecter tous les appareils » :
+boucler sur la liste.
 
 ## 6. Tester sans l'app (curl)
 
@@ -257,12 +277,16 @@ curl -s $BASE/oauth/token \
 curl -s $BASE/me -H "Authorization: Bearer ACCESS_TOKEN"
 ```
 
-## 7. Limites connues / à venir
+## 7. Consentement (relais) — hors périmètre mobile
 
-- Pas d'écran de consentement : tout client enregistré obtient un code si l'utilisateur a une session.
-- Pas de période de grâce sur la rotation du refresh token (voir 2.4).
-- Pas encore d'endpoint pour lister / révoquer ses appareils (les données `device_name` / `family_id` sont déjà stockées).
-- `assetlinks.json` (Android) non servi.
-- Le serveur d'auth ne propose pas de `logout` global des autres appareils.
+`chauffagistes-mobile` est un client « first party » : **aucun écran de consentement**, le code est renvoyé directement.
+Le client `chauffagistes-relay` (relais auto-hébergé) passe en revanche par une page du front (`/consent`) où l'utilisateur
+doit cliquer « Autoriser » : cela ne concerne pas l'app mobile, mais explique la présence de `GET/POST /oauth/consent`.
+
+## 8. Limites connues
+
+- Pas de « déconnecter tous les appareils » en un appel (voir 5bis).
+- La révocation d'un appareil n'invalide pas l'access token déjà émis (15 min max).
+- Tout compte ayant une session web valide dans le navigateur système est connecté sans écran de login (SSO), pour le client mobile.
 
 Source de vérité : `src/v1/handlers/oauth.py` et `tests/integration/v1/oauth/test_oauth_http.py` (chaque comportement ci-dessus y est testé).
