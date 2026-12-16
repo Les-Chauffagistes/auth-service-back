@@ -5,8 +5,8 @@ from chauff_cmn.models import User, ExchangeCodePayload, ExchangeCodeStatus
 
 from prisma import Prisma
 
-from ..auth import resolve_authenticated_user_id
-from ..cookie import delete_cookies, set_cookie_and_redirect, ACCESS_TOKEN_COOKIE_NAME
+from ..auth import extract_access_token, resolve_authenticated_user_id
+from ..cookie import delete_cookies, set_cookie_and_redirect
 from ..jwt import (
     create_access_token,
     create_onboarding_token,
@@ -20,7 +20,7 @@ from ..app import routes
 
 @routes.get("/me")
 async def me(request: Request):
-    access_token = request.cookies.get(ACCESS_TOKEN_COOKIE_NAME)
+    access_token = extract_access_token(request)
 
     if not access_token:
         return json_response({"error": "Missing token"}, status=401)
@@ -127,7 +127,7 @@ async def complete_lightning_onboarding(_: Request):
 
 @routes.get("/providers")
 async def get_linked_providers(request: Request):
-    if not request.cookies.get(ACCESS_TOKEN_COOKIE_NAME):
+    if not extract_access_token(request):
         return json_response({"error": "Missing token"}, status=401)
 
     user_id = resolve_authenticated_user_id(request)
