@@ -11,9 +11,11 @@ from src.v1.services.db_utils import create_with_sequence_repair
 ACCESS_TOKEN_EXPIRE_MINUTES = 15
 REFRESH_TOKEN_EXPIRE_DAYS = 30
 ONBOARDING_TOKEN_EXPIRE_MINUTES = 10
+RELAY_TOKEN_TYPE = "relay"
+OAUTH_REQUEST_EXPIRE_MINUTES = 15
 
 
-def create_access_token(user_id: int, pseudo: str | None) -> str:
+def create_access_token(user_id: int, pseudo: str | None, client_id: str | None = None) -> str:
     payload = {
         "sub": str(user_id),
         "pseudo": pseudo,
@@ -21,7 +23,33 @@ def create_access_token(user_id: int, pseudo: str | None) -> str:
         "iat": datetime.now(timezone.utc),
         "exp": datetime.now(timezone.utc) + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES),
     }
+    if client_id is not None:
+        payload["client_id"] = client_id
     return jwt.encode(payload, settings.jwt_secret, algorithm="HS256")
+
+
+def create_relay_token(user_id: int, pseudo: str | None, client_id: str, scope: str) -> str:
+    """Token d'un relais auto-hébergé. `type` différent de "access" : les services qui
+    n'acceptent que type=="access" (bitcoin-service, boutique...) le rejettent, sans qu'il
+    faille toucher à leur code. Pas de claim `aud` : PyJWT lèverait InvalidAudienceError
+    chez tous les consommateurs actuels, qui ne passent pas d'`audience` à decode()."""
+    payload = {
+        "sub": str(user_id),
+        "pseudo": pseudo,
+        "type": RELAY_TOKEN_TYPE,
+        "client_id": client_id,
+        "scope": scope,
+        "iat": datetime.now(timezone.utc),
+        "exp": datetime.now(timezone.utc) + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES),
+    }
+    return jwt.encode(payload, settings.jwt_secret, algorithm="HS256")
+
+
+def decode_relay_token(token: str) -> dict:
+    payload = jwt.decode(token, settings.jwt_secret, algorithms=["HS256"])
+    if payload.get("type") != RELAY_TOKEN_TYPE:
+        raise jwt.InvalidTokenError("Invalid token type")
+    return payload
 
 
 def create_onboarding_token(ln_key: str) -> str:
@@ -75,7 +103,9 @@ async def rotate_refresh_token(db: Prisma, refresh_token: str):
     token_hash = _hash_refresh_token(refresh_token)
     stored_token = await db.refresh_tokens.find_unique(where={"token_hash": token_hash})
 
-    if stored_token is None or stored_token.revoked_at is not None:
+    # Les refresh tokens OAuth (client_id renseigné) ne passent que par /oauth/token : sinon un
+    # token de relais, limité à un scope, s'échangerait ici contre une session web complète.
+    if stored_token is None or stored_token.revoked_at is not None or stored_token.client_id is not None:
         raise jwt.InvalidTokenError("Invalid refresh token")
 
     now = datetime.now(timezone.utc)
@@ -105,3 +135,23 @@ async def rotate_refresh_token(db: Prisma, refresh_token: str):
     )
 
     return user, new_refresh_token
+
+
+def create_oauth_request_token(params: dict) -> str:
+    """Capture les paramètres d'un /oauth/authorize en attente de login. Un seul paramètre opaque
+    (base64url + points) survit au `redirect` du front, qui le réinjecte non encodé dans
+    /discord/login?redirect=... : une URL avec `&` y serait tronquée."""
+    payload = {
+        **params,
+        "type": "oauth_request",
+        "iat": datetime.now(timezone.utc),
+        "exp": datetime.now(timezone.utc) + timedelta(minutes=OAUTH_REQUEST_EXPIRE_MINUTES),
+    }
+    return jwt.encode(payload, settings.jwt_secret, algorithm="HS256")
+
+
+def decode_oauth_request_token(token: str) -> dict:
+    payload = jwt.decode(token, settings.jwt_secret, algorithms=["HS256"])
+    if payload.get("type") != "oauth_request":
+        raise jwt.InvalidTokenError("Invalid token type")
+    return payload
