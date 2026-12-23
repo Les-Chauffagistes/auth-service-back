@@ -10,24 +10,26 @@ from aiohttp.web import Response, json_response
 from aiohttp.web_request import Request
 
 from src.middlewares.cors import ALLOWED_ORIGINS
-from src.settings import consent_url, login_url, public_base_url
+from src.settings import consent_url, front_url, login_url, public_base_url
 
 from ..app import routes
-from ..auth import resolve_authenticated_user_id
-from ..cookie import REFRESH_TOKEN_COOKIE_NAME, set_cookie_and_redirect
+from ..auth import extract_access_token, resolve_authenticated_user_id
+from ..cookie import ACCESS_TOKEN_COOKIE_NAME, REFRESH_TOKEN_COOKIE_NAME, set_cookie_and_redirect
 from ..jwt import (
     ACCESS_TOKEN_EXPIRE_MINUTES,
     create_consent_token,
     create_oauth_request_token,
+    decode_access_token,
     decode_consent_token,
     decode_oauth_request_token,
 )
-from ..services.oauth.clients import get_client
+from ..services.oauth.clients import MOBILE_CLIENT_ID, get_client
 from ..services.oauth.codes import create_authorization_code
 from ..services.oauth.pkce import is_valid_code_challenge
 from ..services.oauth.refresh import list_devices, revoke_device, revoke_refresh_token
 from ..services.oauth.tokens import InvalidGrantError, TokenGrant, grant_from_authorization_code, grant_from_refresh_token
-from ..services.session import Session, refresh_session
+from ..services.oauth.web_session import WEB_SESSION_CODE_TTL_SECONDS, consume_web_session_code, create_web_session_code
+from ..services.session import Session, open_session, refresh_session
 from ..services.user import get_user_by_id
 
 _NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
@@ -305,6 +307,50 @@ async def oauth_consent_decision(request: Request):
         )
         redirect = _redirect_params_url(claims["redirect_uri"], {"code": code, "state": claims.get("state")})
     return json_response({"redirect_to": redirect}, headers=_NO_STORE)
+
+
+# --- Session web ouverte depuis l'app ---------------------------------------------------------
+
+def _mobile_user_id(request: Request) -> int | None:
+    """Utilisateur d'un access token de l'app mobile présenté en Bearer. Un cookie web ne suffit pas."""
+    if request.cookies.get(ACCESS_TOKEN_COOKIE_NAME):
+        return None
+    token = extract_access_token(request)
+    if not token:
+        return None
+    try:
+        claims = decode_access_token(token)
+        if claims.get("client_id") != MOBILE_CLIENT_ID:
+            return None
+        return int(claims["sub"])
+    except (jwt.InvalidTokenError, KeyError, ValueError, TypeError):
+        return None
+
+
+@routes.post("/oauth/web-session")
+async def oauth_web_session_create(request: Request):
+    user_id = _mobile_user_id(request)
+    if user_id is None:
+        return _json_error("unauthorized", 401)
+
+    code = await create_web_session_code(request.app["prisma"], user_id)
+    return json_response({"code": code, "expires_in": WEB_SESSION_CODE_TTL_SECONDS}, headers=_NO_STORE)
+
+
+@routes.get("/oauth/web-session")
+async def oauth_web_session_open(request: Request):
+    """Ouvert dans le navigateur. La destination est fixe (accueil du front) : pas d'open redirect.
+    Code invalide : même redirection, sans cookie."""
+    response = _found(front_url())
+    prisma = request.app["prisma"]
+    user_id = await consume_web_session_code(prisma, request.query.get("code", ""))
+    if user_id is None:
+        return response
+    user = await get_user_by_id(prisma, user_id)
+    if user is None:
+        return response
+    session = await open_session(prisma, user)
+    return set_cookie_and_redirect(response, session.access_token, session.refresh_token)
 
 
 # --- Appareils --------------------------------------------------------------------------------

@@ -52,6 +52,11 @@ def login_url() -> str:
     return f"{parts.scheme}://{host}/login"
 
 
+def front_url() -> str:
+    """Accueil du front (page du compte), sur la même origine que la page de login."""
+    return f"{_origin(login_url())}/"
+
+
 def consent_url() -> str:
     """Écran de consentement du front, à côté de la page de login."""
     parts = urlsplit(login_url())
