@@ -325,3 +325,35 @@ async def test_concurrent_refreshes_of_the_same_token_let_only_one_through(clien
         if winner is not None:
             again = await _token(client, grant_type="refresh_token", client_id=MOBILE, refresh_token=(await winner.json())["refresh_token"])
             assert again.status == 400
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("competitor", ["replay", "logout"])
+async def test_revocation_during_a_rotation_leaves_no_active_token(prisma_client, user, monkeypatch, competitor):
+    """Ralentit l'insertion pour forcer la révocation à tomber au milieu de la rotation."""
+    import asyncio
+
+    from src.v1.services.oauth import refresh
+
+    token = await refresh.issue_refresh_token(prisma_client, user.id, MOBILE)
+    original_insert = refresh._insert
+    inserting = asyncio.Event()
+
+    async def slow_insert(db, **kwargs):
+        inserting.set()
+        await asyncio.sleep(0.3)
+        return await original_insert(db, **kwargs)
+
+    monkeypatch.setattr(refresh, "_insert", slow_insert)
+
+    async def compete():
+        await inserting.wait()
+        if competitor == "replay":
+            with pytest.raises(jwt.InvalidTokenError):
+                await refresh.rotate_refresh_token(prisma_client, token, MOBILE)
+        else:
+            await refresh.revoke_refresh_token(prisma_client, token, MOBILE)
+
+    await asyncio.gather(refresh.rotate_refresh_token(prisma_client, token, MOBILE), compete())
+
+    assert await prisma_client.refresh_tokens.count(where={"user_id": user.id, "revoked_at": None}) == 0

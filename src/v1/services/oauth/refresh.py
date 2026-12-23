@@ -3,6 +3,7 @@
 Un token déjà utilisé qui revient signifie qu'une copie a fuité (téléphone volé, relais
 compromis) : toute la famille est révoquée, le propriétaire légitime doit se reconnecter.
 """
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from secrets import token_urlsafe
@@ -30,19 +31,15 @@ async def _insert(
 ) -> str:
     token = token_urlsafe(48)
     expires_at = datetime.now(timezone.utc) + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
-    await create_with_sequence_repair(
-        db,
-        "refresh_tokens",
-        lambda: db.refresh_tokens.create(
-            data={
-                "token_hash": _hash(token),
-                "user_id": user_id,
-                "expires_at": expires_at,
-                "client_id": client_id,
-                "family_id": family_id,
-                "device_name": device_name,
-            }
-        ),
+    await db.refresh_tokens.create(
+        data={
+            "token_hash": _hash(token),
+            "user_id": user_id,
+            "expires_at": expires_at,
+            "client_id": client_id,
+            "family_id": family_id,
+            "device_name": device_name,
+        }
     )
     return token
 
@@ -51,8 +48,11 @@ async def issue_refresh_token(
     db: Prisma, user_id: int, client_id: str, device_name: str | None = None
 ) -> str:
     """Démarre une nouvelle famille (une par connexion d'appareil)."""
-    return await _insert(
-        db, user_id=user_id, client_id=client_id, family_id=str(uuid4()), device_name=device_name
+    family_id = str(uuid4())
+    return await create_with_sequence_repair(
+        db,
+        "refresh_tokens",
+        lambda: _insert(db, user_id=user_id, client_id=client_id, family_id=family_id, device_name=device_name),
     )
 
 
@@ -65,11 +65,36 @@ def _within_grace(rotated_at: datetime) -> bool:
     return datetime.now(timezone.utc) - rotated_at <= timedelta(seconds=grace)
 
 
-async def revoke_family(db: Prisma, family_id: str) -> None:
-    await db.refresh_tokens.update_many(
+@asynccontextmanager
+async def _family_lock(db: Prisma, family_id: str):
+    """Transaction qui sérialise les rotations et révocations d'une même famille.
+
+    Sans ce verrou, une révocation peut passer entre le marquage de l'ancien token et
+    l'insertion du nouveau, qui resterait alors actif.
+    """
+    async def lock(tx: Prisma):
+        await tx.execute_raw("SELECT pg_advisory_xact_lock(hashtext($1))", family_id)
+
+    if db.is_transaction():  # l'appelant gère déjà la transaction
+        await lock(db)
+        yield db
+        return
+
+    async with db.tx() as tx:
+        await lock(tx)
+        yield tx
+
+
+async def _revoke_locked(tx: Prisma, family_id: str) -> None:
+    await tx.refresh_tokens.update_many(
         where={"family_id": family_id, "revoked_at": None},
         data={"revoked_at": datetime.now(timezone.utc)},
     )
+
+
+async def revoke_family(db: Prisma, family_id: str) -> None:
+    async with _family_lock(db, family_id) as tx:
+        await _revoke_locked(tx, family_id)
 
 
 async def rotate_refresh_token(db: Prisma, refresh_token: str, client_id: str):
@@ -91,9 +116,19 @@ async def rotate_refresh_token(db: Prisma, refresh_token: str, client_id: str):
         user = await db.users.find_unique(where={"id": stored.user_id})
         if user is None:
             raise jwt.InvalidTokenError("Unknown user")
-        sibling = await _insert(
-            db, user_id=stored.user_id, client_id=client_id, family_id=stored.family_id, device_name=stored.device_name
-        )
+        async def insert_sibling() -> str | None:
+            async with _family_lock(db, stored.family_id) as tx:
+                current = await tx.refresh_tokens.find_unique(where={"id": stored.id})
+                if current is None or current.revoked_at is not None:
+                    return None
+                return await _insert(
+                    tx, user_id=stored.user_id, client_id=client_id,
+                    family_id=stored.family_id, device_name=stored.device_name,
+                )
+
+        sibling = await create_with_sequence_repair(db, "refresh_tokens", insert_sibling)
+        if sibling is None:
+            raise jwt.InvalidTokenError("Invalid refresh token")
         return user, sibling
 
     now = datetime.now(timezone.utc)
@@ -109,22 +144,26 @@ async def rotate_refresh_token(db: Prisma, refresh_token: str, client_id: str):
         raise jwt.InvalidTokenError("Unknown user")
 
     # UPDATE conditionnel : de deux rotations concurrentes du même token, une seule passe ;
-    # l'autre est traitée comme un rejeu.
-    claimed = await db.refresh_tokens.update_many(
-        where={"id": stored.id, "rotated_at": None, "revoked_at": None},
-        data={"rotated_at": now},
-    )
-    if claimed == 0:
-        await revoke_family(db, stored.family_id)
-        raise jwt.InvalidTokenError("Refresh token reuse detected")
+    # l'autre est traitée comme un rejeu. Marquage et insertion sont atomiques.
+    async def claim_and_insert() -> str | None:
+        async with _family_lock(db, stored.family_id) as tx:
+            claimed = await tx.refresh_tokens.update_many(
+                where={"id": stored.id, "rotated_at": None, "revoked_at": None},
+                data={"rotated_at": now},
+            )
+            if claimed == 0:
+                # Ne pas lever ici : l'exception annulerait la révocation.
+                await _revoke_locked(tx, stored.family_id)
+                return None
+            return await _insert(
+                tx, user_id=stored.user_id, client_id=client_id,
+                family_id=stored.family_id, device_name=stored.device_name,
+            )
 
-    new_token = await _insert(
-        db,
-        user_id=stored.user_id,
-        client_id=client_id,
-        family_id=stored.family_id,
-        device_name=stored.device_name,
-    )
+    # La réparation de séquence englobe la transaction : une violation d'unicité l'annule.
+    new_token = await create_with_sequence_repair(db, "refresh_tokens", claim_and_insert)
+    if new_token is None:
+        raise jwt.InvalidTokenError("Refresh token reuse detected")
     return user, new_token
 
 
