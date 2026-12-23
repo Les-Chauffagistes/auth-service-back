@@ -2,25 +2,18 @@ import jwt
 from aiohttp.web_request import Request
 from aiohttp.web import json_response
 from chauff_cmn.models import User, ExchangeCodePayload, ExchangeCodeStatus
-
-from prisma import Prisma
-
-from ..auth import resolve_authenticated_user_id
-from ..cookie import delete_cookies, set_cookie_and_redirect, ACCESS_TOKEN_COOKIE_NAME
-from ..jwt import (
-    create_access_token,
-    create_onboarding_token,
-    create_refresh_token,
-    decode_access_token,
-    rotate_refresh_token,
-)
-from ..services.lightning.exchange import consume_exchange_code
+from ..auth import extract_access_token, resolve_authenticated_user_id
+from ..cookie import delete_cookies, set_cookie_and_redirect
+from ..jwt import decode_access_token
+from ..services.lightning.redeem import ExchangeUserNotFoundError, InvalidExchangeCodeError, redeem_exchange_code
+from ..services.session import refresh_session
+from ..services.user import get_linked_providers as find_linked_providers
 from ..app import routes
 
 
 @routes.get("/me")
 async def me(request: Request):
-    access_token = request.cookies.get(ACCESS_TOKEN_COOKIE_NAME)
+    access_token = extract_access_token(request)
 
     if not access_token:
         return json_response({"error": "Missing token"}, status=401)
@@ -51,26 +44,18 @@ async def refresh_token(request: Request):
     if not provided_refresh_token:
         return json_response({"error": "Missing refresh token"}, status=401)
 
-    prisma = request.app["prisma"]
-
     try:
-        user, new_refresh_token = await rotate_refresh_token(
-            prisma, provided_refresh_token
-        )
+        session = await refresh_session(request.app["prisma"], provided_refresh_token)
     except jwt.ExpiredSignatureError:
         return json_response({"error": "Refresh token expired"}, status=401)
     except jwt.InvalidTokenError:
         return json_response({"error": "Invalid refresh token"}, status=401)
 
-    access_token = create_access_token(user.id, user.pseudo)
-    payload = decode_access_token(access_token)
-    response = set_cookie_and_redirect(
-        json_response({"user_id": payload["sub"], "pseudo": payload["pseudo"]}),
-        access_token,
-        new_refresh_token,
+    return set_cookie_and_redirect(
+        json_response({"user_id": str(session.user.id), "pseudo": session.user.pseudo}),
+        session.access_token,
+        session.refresh_token,
     )
-
-    return response
 
 
 @routes.delete("/logout")
@@ -90,35 +75,30 @@ async def exchange(request: Request):
     if not code:
         return json_response({"error": "Missing code"}, status=400)
 
-    payload = consume_exchange_code(code)
-    if payload is None:
+    try:
+        result = await redeem_exchange_code(request.app["prisma"], code)
+    except InvalidExchangeCodeError:
         return json_response({"error": "Invalid or expired code"}, status=401)
-
-    if payload["type"] == "onboarding":
-        session_token = create_onboarding_token(payload["ln_key"])
-        return json_response(ExchangeCodePayload(
-            status=ExchangeCodeStatus.onboarding,
-            session_token=session_token
-        ).model_dump(mode="json"))
-
-    prisma: Prisma = request.app["prisma"]
-    user = await prisma.users.find_unique(where={"id": payload["user_id"]})
-    if user is None:
+    except ExchangeUserNotFoundError:
         return json_response({"error": "User not found"}, status=404)
 
-    access_token = create_access_token(user.id, user.pseudo)
-    refresh_token = await create_refresh_token(prisma, user.id)
+    if isinstance(result, str):
+        return json_response(ExchangeCodePayload(
+            status=ExchangeCodeStatus.onboarding,
+            session_token=result
+        ).model_dump(mode="json"))
 
     return set_cookie_and_redirect(
         json_response(
             ExchangeCodePayload(
                 status=ExchangeCodeStatus.logged_in,
-                user=User(user_id=str(user.id), pseudo=user.pseudo),
+                user=User(user_id=str(result.user.id), pseudo=result.user.pseudo),
             ).model_dump(mode="json")
         ),
-        access_token,
-        refresh_token,
+        result.access_token,
+        result.refresh_token,
     )
+
 
 @routes.post("/lightning/complete")
 async def complete_lightning_onboarding(_: Request):
@@ -127,23 +107,11 @@ async def complete_lightning_onboarding(_: Request):
 
 @routes.get("/providers")
 async def get_linked_providers(request: Request):
-    if not request.cookies.get(ACCESS_TOKEN_COOKIE_NAME):
+    if not extract_access_token(request):
         return json_response({"error": "Missing token"}, status=401)
 
     user_id = resolve_authenticated_user_id(request)
     if user_id is None:
         return json_response({"error": "Invalid token"}, status=401)
 
-    prisma: Prisma = request.app["prisma"]
-    has_discord = await prisma.discord_users.find_first(where={"user_id": user_id}) is not None
-    has_lightning = await prisma.ln_users.find_first(where={"user_id": user_id}) is not None
-    credentials = await prisma.password_users.find_first(where={"user_id": user_id})
-
-    return json_response(
-        {
-            "discord": has_discord,
-            "lightning": has_lightning,
-            "credentials": credentials is not None,
-            "username": credentials.username if credentials is not None else None,
-        }
-    )
+    return json_response(await find_linked_providers(request.app["prisma"], user_id))

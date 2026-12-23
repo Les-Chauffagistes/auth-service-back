@@ -1,4 +1,5 @@
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic_settings import BaseSettings
 
@@ -15,9 +16,51 @@ class Settings(BaseSettings):
     # "development" est le seul cas où les cookies auth passent en clair (dev sur
     # localhost, sans TLS) — tout le reste (staging/production) doit rester secure.
     environment: Literal["development", "staging", "production"] = "production"
+    # Optionnels : dérivés de discord_callback_url (même hôte API) si absents, pour qu'un
+    # déploiement sans ces variables continue de démarrer.
+    public_base_url: str | None = None
+    login_url: str | None = None
+    # AppIDs iOS (TEAMID.bundle.id) séparés par des virgules, servis dans l'AASA.
+    apple_app_ids: str = ""
+    # Android App Links (assetlinks.json) : package + empreintes SHA-256 du certificat, séparées par des virgules.
+    android_package_name: str = ""
+    android_cert_fingerprints: str = ""
+    # 0 = rotation stricte (tout rejeu révoque la famille). > 0 : un token déjà tourné est encore accepté
+    # pendant N secondes, pour absorber une réponse perdue côté réseau mobile.
+    oauth_refresh_grace_seconds: int = 0
 
 
     model_config = {"env_file": ".env", "extra": "allow"}
+
+
+def _origin(url: str) -> str:
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+def public_base_url() -> str:
+    """Origine publique de ce service (celle qu'atteint le navigateur de l'utilisateur)."""
+    return (settings.public_base_url or _origin(settings.discord_callback_url)).rstrip("/")
+
+
+def login_url() -> str:
+    """Page de login du front : api.auth.<domaine> -> auth.<domaine>."""
+    if settings.login_url:
+        return settings.login_url
+    parts = urlsplit(public_base_url())
+    host = parts.netloc.removeprefix("api.")
+    return f"{parts.scheme}://{host}/login"
+
+
+def front_url() -> str:
+    """Accueil du front (page du compte), sur la même origine que la page de login."""
+    return f"{_origin(login_url())}/"
+
+
+def consent_url() -> str:
+    """Écran de consentement du front, à côté de la page de login."""
+    parts = urlsplit(login_url())
+    return f"{parts.scheme}://{parts.netloc}/consent"
 
 
 settings = Settings()  # type: ignore[call-arg]
