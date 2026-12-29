@@ -23,6 +23,7 @@ from ..jwt import (
     decode_consent_token,
     decode_oauth_request_token,
 )
+from ..services.account_deletion.guard import AccountDeletionPendingError
 from ..services.oauth.clients import MOBILE_CLIENT_ID, get_client
 from ..services.oauth.codes import create_authorization_code
 from ..services.oauth.pkce import is_valid_code_challenge
@@ -194,7 +195,7 @@ async def oauth_token(request: Request):
                 code_verifier=form.get("code_verifier"),
                 device_name=form.get("device_name") or None,
             )
-        except InvalidGrantError:
+        except (InvalidGrantError, AccountDeletionPendingError):
             return _token_error("invalid_grant")
         return _token_response(grant)
 
@@ -349,7 +350,10 @@ async def oauth_web_session_open(request: Request):
     user = await get_user_by_id(prisma, user_id)
     if user is None:
         return response
-    session = await open_session(prisma, user)
+    try:
+        session = await open_session(prisma, user)
+    except AccountDeletionPendingError:
+        return response
     return set_cookie_and_redirect(response, session.access_token, session.refresh_token)
 
 

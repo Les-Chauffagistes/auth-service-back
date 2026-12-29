@@ -5,6 +5,7 @@ from chauff_cmn.models import User, ExchangeCodePayload, ExchangeCodeStatus
 from ..auth import extract_access_token, resolve_authenticated_user_id
 from ..cookie import delete_cookies, set_cookie_and_redirect
 from ..jwt import decode_access_token
+from ..services.account_deletion.guard import AccountDeletionPendingError
 from ..services.lightning.redeem import ExchangeUserNotFoundError, InvalidExchangeCodeError, redeem_exchange_code
 from ..services.session import refresh_session
 from ..services.user import get_linked_providers as find_linked_providers
@@ -81,6 +82,8 @@ async def exchange(request: Request):
         return json_response({"error": "Invalid or expired code"}, status=401)
     except ExchangeUserNotFoundError:
         return json_response({"error": "User not found"}, status=404)
+    except AccountDeletionPendingError:
+        return json_response({"error": "Account deletion in progress"}, status=403)
 
     if isinstance(result, str):
         return json_response(ExchangeCodePayload(

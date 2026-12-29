@@ -14,6 +14,7 @@ from prisma import Prisma
 
 from src.settings import settings
 from src.v1.jwt import REFRESH_TOKEN_EXPIRE_DAYS
+from src.v1.services.account_deletion.guard import ensure_account_active
 from src.v1.services.db_utils import create_with_sequence_repair
 
 
@@ -48,6 +49,7 @@ async def issue_refresh_token(
     db: Prisma, user_id: int, client_id: str, device_name: str | None = None
 ) -> str:
     """Démarre une nouvelle famille (une par connexion d'appareil)."""
+    await ensure_account_active(db, user_id)
     family_id = str(uuid4())
     return await create_with_sequence_repair(
         db,
@@ -107,6 +109,7 @@ async def rotate_refresh_token(db: Prisma, refresh_token: str, client_id: str):
 
     if stored.revoked_at is not None:
         raise jwt.InvalidTokenError("Invalid refresh token")
+    await ensure_account_active(db, stored.user_id)
 
     if stored.rotated_at is not None:
         if not _within_grace(stored.rotated_at):

@@ -97,3 +97,29 @@ model web_session_codes {
   created_at DateTime @default(now()) @db.Timestamp(6)
   users      users    @relation(fields: [user_id], references: [id], onDelete: Cascade)
 }
+
+enum deletion_ack_status {
+  done
+  blocked
+}
+
+/// Demande de suppression de compte. Pas de clé étrangère vers users : la ligne survit à la
+/// suppression définitive, comme trace et pour ne jamais réattribuer l'identifiant.
+model account_deletions {
+  user_id      BigInt                  @id
+  requested_at DateTime                @default(now()) @db.Timestamptz(6)
+  completed_at DateTime?               @db.Timestamptz(6)
+  acks         account_deletion_acks[]
+}
+
+/// Dernière réponse de chaque service consommateur.
+model account_deletion_acks {
+  user_id    BigInt
+  service    String
+  status     deletion_ack_status
+  reason     String?
+  updated_at DateTime            @default(now()) @db.Timestamptz(6)
+  deletion   account_deletions   @relation(fields: [user_id], references: [user_id], onDelete: Cascade)
+
+  @@id([user_id, service])
+}

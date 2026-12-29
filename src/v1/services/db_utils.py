@@ -22,8 +22,11 @@ async def create_with_sequence_repair(db: Prisma, table: str, create: Callable[[
         if "id" not in target:
             raise
 
+        highest = f'(SELECT MAX(id) FROM "{table}")'
+        if table == "users":
+            # Un compte supprimé garde son identifiant : les autres services l'ont peut-être conservé.
+            highest = f"GREATEST({highest}, (SELECT MAX(user_id) FROM account_deletions))"
         await db.execute_raw(
-            f"SELECT setval(pg_get_serial_sequence('\"{table}\"', 'id'), "
-            f'COALESCE((SELECT MAX(id) FROM "{table}"), 1))'
+            f"SELECT setval(pg_get_serial_sequence('\"{table}\"', 'id'), COALESCE({highest}, 1))"
         )
         return await create()

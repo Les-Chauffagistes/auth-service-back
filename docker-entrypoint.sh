@@ -9,6 +9,11 @@ export DATABASE_URL="postgresql://${DB_USER}:${DB_PASSWORD}@${DB_HOST}:5432/${DB
 DISCORD_CLIENT_SECRET=$(cat /run/secrets/discord_client_secret)
 JWT_SECRET=$(cat /run/secrets/jwt_secret)
 export DISCORD_CLIENT_SECRET JWT_SECRET
+# Optionnel : sans ce secret, la suppression de compte reste désactivée.
+if [ -f /run/secrets/deletion_service_tokens ]; then
+  DELETION_SERVICE_TOKENS=$(cat /run/secrets/deletion_service_tokens)
+  export DELETION_SERVICE_TOKENS
+fi
 
 until prisma migrate deploy; do
   echo "DB pas prête, nouvel essai dans 2s..."

@@ -5,6 +5,7 @@ from aiohttp.web_request import Request
 from ..auth import resolve_authenticated_user_id
 from ..cookie import set_cookie_and_redirect
 from ..app import routes
+from ..services.account_deletion.guard import AccountDeletionPendingError
 from ..services.discord.login import (
     DiscordOAuthError,
     DiscordProviderAlreadyLinkedError,
@@ -74,5 +75,7 @@ async def discord_callback(request: Request):
         return json_response({"error": str(exc)}, status=401)
     except DiscordProviderAlreadyLinkedError as exc:
         return json_response({"error": str(exc)}, status=409)
+    except AccountDeletionPendingError:
+        return json_response({"error": "Account deletion in progress"}, status=403)
 
     return set_cookie_and_redirect(HTTPFound(redirect), session.access_token, session.refresh_token)

@@ -1,6 +1,7 @@
 from typing import Literal
 from urllib.parse import urlsplit
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings
 
 
@@ -28,6 +29,18 @@ class Settings(BaseSettings):
     # 0 = rotation stricte (tout rejeu révoque la famille). > 0 : un token déjà tourné est encore accepté
     # pendant N secondes, pour absorber une réponse perdue côté réseau mobile.
     oauth_refresh_grace_seconds: int = 0
+    # Services qui doivent confirmer chaque suppression de compte, avec leur token (JSON :
+    # {"coins": "<token>"}). Vide : la suppression de compte est désactivée.
+    deletion_service_tokens: dict[str, str] = {}
+
+    @field_validator("deletion_service_tokens")
+    @classmethod
+    def _tokens_are_strong_and_distinct(cls, tokens: dict[str, str]) -> dict[str, str]:
+        if any(len(token) < 32 for token in tokens.values()):
+            raise ValueError("chaque token doit faire au moins 32 caractères")
+        if len(set(tokens.values())) != len(tokens):
+            raise ValueError("chaque service doit avoir son propre token")
+        return tokens
 
 
     model_config = {"env_file": ".env", "extra": "allow"}
