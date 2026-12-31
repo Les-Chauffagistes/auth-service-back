@@ -4,6 +4,7 @@ from aiohttp.web import json_response
 
 from ..auth import resolve_authenticated_user_id
 from ..cookie import set_cookie_and_redirect
+from ..services.account_deletion.guard import AccountDeletionPendingError
 from ..services.username_password.register import CredentialsProviderAlreadyLinkedError
 from ..services.username_password.session import link_credentials_to_user, login_or_register as login_or_register_user
 from ..excpetions import UsernameAlreadyInUseException, WrongCredentialsException
@@ -20,6 +21,8 @@ async def login_or_register(request: Request):
         return json_response({"error": "Username already in use"}, status=409)
     except WrongCredentialsException:
         return json_response({"error": "Unknown user or wrong password"}, status=401)
+    except AccountDeletionPendingError:
+        return json_response({"error": "Account deletion in progress"}, status=403)
 
     return set_cookie_and_redirect(HTTPOk(), session.access_token, session.refresh_token)
 
@@ -41,5 +44,7 @@ async def link_credentials(request: Request):
         return json_response({"error": str(exc)}, status=409)
     except ValueError as exc:
         return json_response({"error": str(exc)}, status=404)
+    except AccountDeletionPendingError:
+        return json_response({"error": "Account deletion in progress"}, status=403)
 
     return set_cookie_and_redirect(HTTPOk(), session.access_token, session.refresh_token)

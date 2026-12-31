@@ -6,6 +6,7 @@ import jwt
 from prisma import Prisma
 
 from src.settings import settings
+from src.v1.services.account_deletion.guard import ensure_account_active
 from src.v1.services.db_utils import create_with_sequence_repair
 
 ACCESS_TOKEN_EXPIRE_MINUTES = 15
@@ -82,6 +83,7 @@ def _hash_refresh_token(token: str) -> str:
 
 
 async def create_refresh_token(db: Prisma, user_id: int) -> str:
+    await ensure_account_active(db, user_id)
     refresh_token = token_urlsafe(48)
     expires_at = datetime.now(timezone.utc) + timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS)
 
@@ -124,6 +126,7 @@ async def rotate_refresh_token(db: Prisma, refresh_token: str):
     user = await db.users.find_unique(where={"id": stored_token.user_id})
     if user is None:
         raise jwt.InvalidTokenError("Unknown user")
+    await ensure_account_active(db, user.id)
 
     new_refresh_token = token_urlsafe(48)
     await db.refresh_tokens.update(
